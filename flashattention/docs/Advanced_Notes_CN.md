@@ -38,7 +38,7 @@ FlashAttention 的原始工作把 attention 的优化重点扩展到 HBM 与片�
 $$
 Q,K,V\in\mathbb R^{N\times d},\qquad
 S=\frac{QK^\top}{\sqrt d},\qquad
-P=\operatorname{softmax}_{\text{row}}(S),\qquad
+P=\mathrm{softmax}_{\text{row}}(S),\qquad
 O=PV.
 $$
 

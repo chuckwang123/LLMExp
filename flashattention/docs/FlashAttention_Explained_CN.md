@@ -30,7 +30,7 @@ Attention 的公式已经很清楚了，为什么还需要 FlashAttention？
 
 $$
 S=\frac{QK^\top}{\sqrt d},
-\qquad P=\operatorname{softmax}(S),
+\qquad P=\mathrm{softmax}(S),
 \qquad O=PV.
 $$
 
