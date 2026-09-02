@@ -11,7 +11,7 @@ LLM 原理学习与可复现的小实验。
 
 [直接阅读中文教程](flashattention/docs/FlashAttention_Explained_CN.md)
 
-先用一个输出为 25 的加权平均，逐步解释分配律、结合律与指数法则，再理解 Online Softmax、rescale 和 CPU/GPU 数据复用。反向传播等细节另有[进阶参考](flashattention/docs/Advanced_Notes_CN.md)。
+从“为什么要搬运完整 S/P”出发，依次解释分块为何卡在 softmax、怎样累计分子分母、为什么减 max，以及最大值变化时如何 rescale。包含完整手算、[数据搬运对照图](flashattention/assets/normal-vs-flashattention-dataflow.svg)、真实矩阵推广、CPU 对比与简短反向传播附录。正文不含代码；更深入的内容另有[进阶参考](flashattention/docs/Advanced_Notes_CN.md)。
 
 ```bash
 cd flashattention

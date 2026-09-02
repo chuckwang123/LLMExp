@@ -1,6 +1,6 @@
 # FlashAttention Explained
 
-从一个加权平均开始：先用简单数字建立直觉，再逐步解释分配律、结合律、指数法则与 GPU 数据搬运。
+从数据搬运问题走到解法：为什么想分块、为什么卡在 softmax，以及分子分母累计、减 max 和 rescale 怎样逐步解决障碍。
 
 **[开始阅读正文 →](docs/FlashAttention_Explained_CN.md)**
 
@@ -15,13 +15,14 @@
 
 | 文件 | 用途 |
 | --- | --- |
-| [中文主线](docs/FlashAttention_Explained_CN.md) | 标量输出 25 的贯穿例子；每一步数学变形都有依据 |
+| [中文主线](docs/FlashAttention_Explained_CN.md) | 问题 → 尝试 → 障碍 → 解法；手算、数学依据、矩阵推广与 CPU 对比 |
+| [Normal vs FlashAttention 对照图](assets/normal-vs-flashattention-dataflow.svg) | HBM 读写、片上计算、S/P 往返与 K/V 分块循环；另有 [PNG](assets/normal-vs-flashattention-dataflow.png) |
 | [进阶参考](docs/Advanced_Notes_CN.md) | 二维 Q/K/V 例子、I/O 估算、causal mask、反向传播和版本差异 |
 | [NumPy 教学实现](examples/attention_numpy.py) | 普通前向、分块前向、重计算反向、状态打印 |
 | [CPU 工作集算例](examples/cpu_working_set.py) | 复算 FP32/FP64 数据预算，不是性能或缓存测量 |
 | [测试](tests/test_attention.py) | 输出一致性、mask、极端 score、梯度与有限差分 |
 | [验证记录](TEST_RESULTS.md) | 已运行的环境、测试范围与未验证事项 |
-| [绘图脚本](assets/build_figures.py) | 重新生成教程中的原创 SVG/PNG 示意图 |
+| [原有绘图脚本](assets/build_figures.py) | 重新生成原有 dataflow、tiling、rescale 三组示意图 |
 | [发布前检查](PUBLISHING.md) | GitHub 文件组织、引用和许可提醒 |
 
 ## 独立实验（可选）：在 CPU 上运行
@@ -57,10 +58,12 @@ Masked output:        [[2.         0.85714286]]
 
 ## 阅读路线
 
-- 主线第 1–3 节：加权平均、公共分母与分块求和，区分分配律、结合律和交换律。
-- 主线第 4–5 节：先解释共同缩放，再推导减最大值和 rescale。
-- 主线第 6–7 节：向量推广、矩阵不交换的反例、GPU 数据搬运和 CPU 对照。
-- 主线第 8 节：数学规则回顾、浮点舍入说明与自测。
+- 主线第 1–2 节：中间矩阵的容量与搬运问题；完整 softmax 公式；直接分块的障碍。
+- 主线第 3–5 节：先累计再归一化、共同缩放、减 max、rescale；贯穿一个输出为 25 的例子。
+- 主线第 6 节：对照图，连接数学解法与 GPU 的数据搬运、片上计算。
+- 主线第 7 节：value 向量、每个 query 的独立状态、Q block 与矩阵乘法规则。
+- 主线第 8 节：CPU blocking、packing、算子融合；区分单个矩阵乘法和整段 attention 的优化。
+- 主线第 9 节与附录：问题—解法回顾、自测，以及不保存 P 时如何做反向传播。
 - 按需查阅[进阶参考](docs/Advanced_Notes_CN.md)：完整 I/O 估算、160 KiB 工作集算例、反向传播与 FA2/FA3。
 
 正文以通用的 Q-block 外层遍历方式教学，并采用最后统一归一化的写法；它更接近 FA2 前向的组织方式，不声称逐行复刻 FA1 的原始 Algorithm 1。
@@ -76,7 +79,7 @@ python -m pip install matplotlib
 python assets/build_figures.py
 ```
 
-图片采用英文短标签，正文提供中文解释；可编辑的源脚本一并保留。
+图片采用英文短标签，正文提供中文解释。上述脚本只重画原有三组图；新增的 Normal vs FlashAttention 数据搬运对照图以独立 SVG/PNG 文件提供，不由该脚本生成。
 
 ## 范围与来源
 
