@@ -1,866 +1,672 @@
-# FlashAttention Explained：从数据搬运到 Online Softmax
+# FlashAttention：从一个加权平均开始
 
-> 数学表达式不变，计算过程可以完全不同。
+这篇文章只沿着一个问题往前走：**Attention 最后只需要一个加权结果，为什么要先存下所有概率？能不能边读、边算，最后得到同样的结果？**
 
-FlashAttention 最值得理解的地方，不是“用了一个更快的矩阵乘法”，而是它把 attention 改写成了一个适合 GPU 存储层级的执行过程：分块计算、立刻消费中间结果，再用少量统计量把各块合并。
+我们先用四个 token 和简单数字把这件事算通。每次变形都说明依据：分配律、结合律、交换律，或者指数法则。等数学解释清楚，再看它为什么适合 GPU，以及 CPU 上有哪些相似思路。
 
-读完这篇教程，你应当能自己解释：softmax 为什么可以跨块合并，为什么分子和分母都要 rescale，以及为什么不保存完整 attention matrix 仍然能做 backward。
+正文只使用文字、数学推导和图示，不包含代码或运行步骤。文中的例子均为教学构造；反向传播、复杂度估算和版本差异放在[进阶参考](Advanced_Notes_CN.md)。
 
-**读者与范围。** 假设你知道 Q/K/V、点积与 softmax，不要求 CUDA 背景。正文先讨论单 batch、单 head，令 key/query 维度与 value 维度都为 $d$；示例代码也支持不同的 value 维度。先忽略 dropout，再加入 mask。后文的 Q-block 外层循环及未归一化输出累积是教学选择，更接近 FA2 前向写法，而不是对 FA1 原始伪代码逐行翻译。
+## 阅读顺序
 
-FlashAttention 的原始工作把 attention 的优化重点扩展到 HBM 与片上存储之间的 I/O，同时利用分块和重计算避免保存大型中间矩阵。[原论文](https://arxiv.org/abs/2205.14135)
-
-## 目录
-
-1. [普通 Attention 到底做了什么](#standard)
-2. [GPU 为什么会等数据](#memory)
-3. [分块带来的新问题](#tiling)
-4. [完整手算：先得到标准答案](#worked)
-5. [Online Softmax：从例子推到公式](#online)
-6. [Causal mask 与完整前向流程](#forward)
-7. [省显存、少搬数据、少计算，是三件事](#cost)
-   - [CPU 对照：cache blocking、packing 与融合](#cpu)
-8. [没有保存 P，Backward 怎么算](#backward)
-9. [FA2 和 FA3 改进了什么](#versions)
-10. [运行代码与自测](#practice)
-11. [常见问题](#faq)
-12. [参考资料](#references)
+1. [Attention 最后究竟要算什么](#standard)
+2. [第一步变形：为什么可以最后再除](#algebra)
+3. [第二步变形：为什么可以分块累加](#tiling)
+4. [数太大怎么办：为什么减最大值](#stable)
+5. [最大值改变后：为什么旧结果要 rescale](#online)
+6. [从一个数到矩阵，再到 GPU](#memory)
+7. [CPU 有没有同样的优化](#cpu)
+8. [串起来、检查理解](#practice)
 
 <a id="standard"></a>
-## 1. 普通 Attention 到底做了什么
+## 1. Attention 最后究竟要算什么
 
-先固定一个 head。若序列长为 $N$，每个 token 的 query、key、value 都是一个长度为 $d$ 的向量，则：
+想象现在只计算**一个 query 的输出**。它要从四个 token 的 values 中收集信息。
 
-$$
-Q,K,V\in\mathbb R^{N\times d},\qquad
-S=\frac{QK^\top}{\sqrt d},\qquad
-P=\operatorname{softmax}_{\text{row}}(S),\qquad
-O=PV.
-$$
+每个 token 有两个相关的东西：
 
-| 对象 | Shape | 一行代表什么 |
-| --- | --- | --- |
-| $Q$ | $N\times d$ | 一个 token 发出的 query |
-| $K$ | $N\times d$ | 一个 token 提供的 key |
-| $K^\top$ | $d\times N$ | 为矩阵乘法转置后的 keys |
-| $S$ | $N\times N$ | 一个 query 对全部 keys 的 scores |
-| $P$ | $N\times N$ | 这一行经过 softmax 后的权重 |
-| $V$ | $N\times d$ | 各个 token 提供的 value |
-| $O$ | $N\times d$ | 用权重加权求和后的输出 |
+- **Score**：这个 query 对它的打分，来自 Q 与 K 的点积及缩放。
+- **Value**：实际要被加权汇总的内容。
 
-对第 $i$ 个 query 而言：
+我们先假设 scores 已经算好，不把 Q/K 的矩阵细节同时引进来。为了方便手算，暂时让每个 value 只有一个数。
 
-$$
-o_i=\sum_{j=1}^{N}p_{ij}v_j.
-$$
+### 1.1 先分清：分数、指数权重、概率
 
-注意，最终只要一个长度为 $d$ 的向量 $o_i$，普通写法却先产生一整行长度为 $N$ 的权重。把所有 query 行合起来，就是两个潜在的 $N\times N$ 中间矩阵：scores $S$ 和 probabilities $P$。
+Softmax 先对 score 取指数，再除以这一行的指数总和。设四个 scores 取指数后的结果如下：
 
-### 1.1 一个具体的显存账单
-
-以下是**单个 head、单个矩阵、每元素 2 bytes** 的存储需求，不是整个模型的显存：
-
-| $N$ | $N^2$ 个元素 | 单个 $S$ 或 $P$ 的大小 |
+| Token | 指数权重 $w$，还不是概率 | Value $v$ |
 | --- | ---: | ---: |
-| 4,096 | 16,777,216 | 32 MiB |
-| 8,192 | 67,108,864 | 128 MiB |
-| 16,384 | 268,435,456 | 512 MiB |
+| A | 2 | 10 |
+| B | 1 | 20 |
+| C | 4 | 30 |
+| D | 1 | 40 |
 
-序列长度翻倍，中间矩阵大小变成四倍。再乘 batch size 和 head 数，量级增长很快。例如 $B=1,H=32,N=8192$ 时，仅一个这样的矩阵就是 4 GiB。
+这里 **2、1、4、1 是取指数后的结果，不是原始 scores**。它们都是正数，但和还不是 1。
 
-但要区分：**张量有多大**，与**它被读写了几次**，不是同一件事。
-
-### 1.2 大矩阵还要在算子之间传递
-
-考虑一种未融合的实现：
-
-1. 矩阵乘法算出 $S$，写回 HBM。
-2. Softmax 读取 $S$，算出 $P$，再写回 HBM。
-3. 第二次矩阵乘法读取 $P$，算出 $O$。
-
-仅 $S/P$ 的生产与消费就涉及四次 $N^2$ 规模的逻辑读写：写 $S$、读 $S$、写 $P$、读 $P$。实际 kernel 和缓存行为可能产生不同的物理流量；这里是在建立数据流模型，不是在声称硬件恰好执行四次完整 HBM 扫描。
-
-![普通 attention 将 S/P 写入全局显存；分块融合路径在片上消费 score 和 probability tile。](../assets/dataflow.svg)
-
-图中 Flash 路径表示 Q-block 常驻的简化前向组织方式。训练时还会保存少量行统计量；不同版本的读写顺序并不完全相同。
-
-**这一节的结论：** 不仅是“矩阵大”，还因为中间结果跨算子存取。能不能只计算最终需要的 $O$，而不把完整 $S/P$ 存下来？
-
-<a id="memory"></a>
-## 2. GPU 为什么会等数据
-
-先用一个不完全精确、但有帮助的类比：HBM 像仓库，片上存储像操作台。仓库容量很大；操作台很小，但正在处理的数据放在那里更方便。
-
-| 存储或执行单元 | 本文中的角色 | 需要避免的误解 |
-| --- | --- | --- |
-| HBM / global memory | 保存大型输入、输出等张量 | 不等于 CPU 内存 |
-| L2 cache | 由硬件管理，可能复用全局访问的数据 | 简化 I/O 模型忽略它，不代表它不存在 |
-| Shared memory | SM 上显式管理的片上存储，可让线程协作复用数据 | 容量不是整张 GPU 的 HBM 容量 |
-| Registers | 保存线程的工作数据和累积状态 | 不是无限大的临时空间 |
-| Tensor Cores 等计算单元 | 执行矩阵运算等计算 | 计算发生在执行单元，不是“SRAM 自己做乘法” |
-
-论文讨论 HBM/SRAM 两级模型，是为了突出算法需要控制的数据搬运。实际实现还涉及寄存器、缓存、同步和不同硬件的专用存储。关于 SM、thread block、warp 及存储层级的关系，可参见 [FA2 论文 §2.1](https://tridao.me/publications/flash2/flash2.pdf)。
-
-### 2.1 为什么更少 FLOPs 不一定更快
-
-一个粗略的思考工具是：
-
-$$
-t\gtrsim\max\left(
-\frac{\text{FLOPs}}{\text{有效计算吞吐}},
-\frac{\text{搬运 bytes}}{\text{有效带宽}}
-\right).
-$$
-
-这不是精确的计时公式，还没有包括 launch、同步等开销；它只提醒我们存在两种不同限制。
-
-如果主要时间花在搬运数据，那么只减少乘加次数不一定显著降低时间。反过来，有时多算一点，却少读写一个巨大张量，总时间反而更短。
-
-也不要走向另一个极端：attention 并非在所有 shape、所有版本、所有 GPU 上都只有 bandwidth 瓶颈。解决 HBM 流量后，矩阵乘法、softmax、片上通信或并行度都可能成为新的限制。
-
-**这一节的结论：** 设计计算顺序时，要问“中间数据在哪里、何时被消费”，不只问“做了多少次乘法”。
-
-这个问题不只属于 GPU。CPU 上也有缓存分块、寄存器复用等优化；读完 online softmax 后，可以在 [§7.7 的 CPU 对照](#cpu) 中看到它们与 FlashAttention 的联系。
-
-<a id="tiling"></a>
-## 3. 分块解决了空间问题，却带来 softmax 问题
-
-把 $Q$ 按 query 行切成大小为 $B_r\times d$ 的块，把 $K/V$ 按 token 行切成大小为 $B_c\times d$ 的块。
-
-对某个 query block $Q_i$，只计算当前 key block 的 score tile：
-
-$$
-S_{ij}=Q_iK_j^\top/\sqrt d\in\mathbb R^{B_r\times B_c}.
-$$
-
-然后消费这个 tile，更新输出，再处理下一个 $K/V$ block。这里 $B_r$ 和 $B_c$ 不必相等，也不是固定的 256；块大小受 head dimension、片上资源和调度约束。
-
-![8×8 scores 的逻辑网格；每块为 2×2。固定 query 行块，顺序处理不同 key/value 列块。](../assets/tiling.svg)
-
-图只是展示 pair 的逻辑关系，**不表示实际分配了完整 8×8 scores**。下面先将 $B_r$ 简化为 1：一次只研究一个 query，避免多行符号掩盖关键数学。
-
-### 3.1 矩阵乘法可以分块，softmax 为什么不能随便分
-
-矩阵乘法的加法累积很好分块；但是 softmax 中，某个位置的权重依赖整行的分母：
-
-$$
-p_j=\frac{e^{s_j}}{\sum_k e^{s_k}}.
-$$
-
-如果只看到前两个 scores，就不知道后面的 scores 会让分母增加多少。先在每个块里做 softmax、再把局部输出直接相加或平均，通常不对。
-
-这里需要特别区分：
-
-- **全局依赖**：最终每个权重的分母包含这一行所有可见 keys。
-- **同时驻留**：这一行所有 scores 是否必须同时放在片上。
-
-前者是数学要求，后者不是。我们接下来寻找一种可以逐块更新、但不丢失全局信息的表示。
-
-### 3.2 为什么 softmax 要减最大值
-
-对任意有限常数 $c$，都有：
-
-$$
-\frac{e^{s_j-c}}{\sum_k e^{s_k-c}}
-=\frac{e^{-c}e^{s_j}}{e^{-c}\sum_k e^{s_k}}
-=\frac{e^{s_j}}{\sum_k e^{s_k}}.
-$$
-
-因此减去同一个常数不改变概率。选 $c=\max_j s_j$，所有指数的输入就不大于 0，避免很大的正数进入 exp 导致溢出。
-
-例如 $[1000,1001]$ 可以改成 $[-1,0]$ 后再求指数。这里改变的是数值表示，不是 attention 的定义。
-
-问题随之变成：**看到新块后最大值变大了，旧结果如何换到新的基准？**
-
-<a id="worked"></a>
-## 4. 完整手算：先得到标准答案
-
-下面所有数字都专门为教学构造。我们选择自然对数，让指数变成小整数，以便把注意力放在合并过程上。
-
-取一个 query：
-
-$$
-q=[\sqrt2,0],\qquad d=2.
-$$
-
-共有 4 个 keys 和 4 个 values：
-
-| 位置 $j$ | $k_j$ | $v_j$ | $s_j=qk_j^\top/\sqrt2$ | $e^{s_j}$ |
-| --- | --- | --- | --- | ---: |
-| 1 | $[\ln2,0]$ | $[1,0]$ | $\ln2$ | 2 |
-| 2 | $[0,0]$ | $[0,2]$ | 0 | 1 |
-| 3 | $[\ln4,0]$ | $[3,1]$ | $\ln4$ | 4 |
-| 4 | $[0,0]$ | $[2,4]$ | 0 | 1 |
-
-例如第一个 score：$\sqrt2\times\ln2/\sqrt2=\ln2$。矩阵计算的 shape 是 $(1\times2)(2\times4)=1\times4$。
-
-### 4.1 普通计算
-
-原始指数和为：
+把它们加起来：
 
 $$
 Z=2+1+4+1=8.
 $$
 
-于是：
+$Z$ 只是给“权重总和”起的名字，不是一个额外的新操作。每个权重除以 8 后，才成为概率：
 
 $$
-P=[1/4,1/8,1/2,1/8].
+P=[2/8,\;1/8,\;4/8,\;1/8].
 $$
 
-最后用概率加权 values：
+四个概率加起来等于 1。它们告诉我们：最终结果中，每个 value 占多少份额。
+
+### 1.2 用概率加权 Value
 
 $$
 \begin{aligned}
 O
-&=\tfrac14[1,0]+\tfrac18[0,2]+\tfrac12[3,1]+\tfrac18[2,4]\\
-&=[2,\tfrac54]=[2,1.25].
+&=\frac28\times10+\frac18\times20+\frac48\times30+\frac18\times40\\
+&=2.5+2.5+15+5\\
+&=25.
 \end{aligned}
 $$
 
-这就是后面要复现的标准答案。我们不是只核对分母，而是一直算到最终输出向量。
+$O$ 表示这个 query 的最终输出。后面无论怎么调整计算顺序，都要得到这个 **25**。
 
-### 4.2 稳定计算仍然得到同一个答案
+到这里，普通流程是：先计算四个指数权重，再得到四个概率，最后用概率加权 values。
 
-最大值为 $m=\ln4$，减去它以后：
+接下来问：**能不能跳过“把四个概率保存下来”这一步？**
+
+<a id="algebra"></a>
+## 2. 第一步变形：为什么可以最后再除
+
+我们先不谈 GPU。只看刚才那个式子。
+
+### 2.1 每一项都可以改写成“乘完再除”
+
+拿第一项来说：
 
 $$
-\exp(S-m)=[1/2,1/4,1,1/4],\qquad \ell=2.
+\begin{aligned}
+\frac28\times10
+&=\left(2\times\frac18\right)\times10 &&\text{除法改为乘倒数}\\
+&=\left(\frac18\times2\right)\times10 &&\text{交换两个标量因子}\\
+&=\frac18\times(2\times10) &&\text{只改变括号}\\
+&=\frac{2\times10}{8}. &&\text{乘倒数写回除法}
+\end{aligned}
 $$
 
-相应的未归一化输出分子是：
+每一步的理由是：
+
+1. **除法的定义**：除以 8，就是乘以 $1/8$。
+2. **标量乘法交换律**：$ab=ba$，可以调整因子的顺序。
+3. **标量乘法结合律**：$(ab)c=a(bc)$，可以调整括号的位置。
+
+这里都是普通的数，所以可以这样交换、组合。后面遇到矩阵乘法时，不能直接照搬交换律。
+
+### 2.2 四项都有同一个因子，可以提出来
+
+对每一项做相同的处理：
 
 $$
-\widetilde O
-=\tfrac12[1,0]+\tfrac14[0,2]+[3,1]+\tfrac14[2,4]
-=[4,5/2].
+O
+=\frac18(2\times10)
++\frac18(1\times20)
++\frac18(4\times30)
++\frac18(1\times40).
 $$
 
-最后 $O=\widetilde O/\ell=[2,1.25]$。
+现在反向使用**乘法对加法的分配律**：
 
-注意两个“分母”不矛盾：$Z=8$ 是未减 max 的指数和；$\ell=2$ 是减去 $m=\ln4$ 后的指数和。两者满足 $Z=e^m\ell$。后文的 $\ell$ 始终使用后一种定义。
+$$
+cx+cy=c(x+y).
+$$
+
+所以：
+
+$$
+\begin{aligned}
+O
+&=\frac18\left(2\times10+1\times20+4\times30+1\times40\right)\\
+&=\frac{200}{8}=25.
+\end{aligned}
+$$
+
+这一步最重要：**我们把四次“除以 8”，变成了最后一次“除以 8”。**
+
+关键条件是：四项的分母相同。如果每一项的分母不同，就不能按这个方式提取同一个因子。
+
+### 2.3 因而只需要维护两份总和
+
+给分子也起个名字：
+
+$$
+U=2\times10+1\times20+4\times30+1\times40=200.
+$$
+
+于是最终输出就是：
+
+$$
+O=U/Z.
+$$
+
+| 记住什么 | 含义 | 本例最终数值 |
+| --- | --- | ---: |
+| $Z$ | 权重总和 | 8 |
+| $U$ | 加权结果总和 | 200 |
+
+**即使现在还不知道最终的 Z，也可以先累计 U。** 因为计算每一项 $w_jv_j$ 时，并不需要用到最终分母。
+
+这和“提前知道每个 token 的最终概率”是两回事。概率现在还不能确定，分子和分母却可以逐步累加。
+
+### 2.4 把四项写成一般公式
+
+以后看到 $\sum$，把它理解成“把这些项全部加起来”。例如：
+
+$$
+\sum_{j=1}^{4}w_jv_j
+=w_1v_1+w_2v_2+w_3v_3+w_4v_4.
+$$
+
+下标 $j$ 只是 token 的编号。刚才的变形，对任意有限数量的 tokens 都成立：
+
+$$
+\underbrace{\sum_j\frac{w_j}{Z}v_j}_{\text{先归一化每一项}}
+=\underbrace{\frac1Z\sum_jw_jv_j}_{\text{提取公共因子}}
+=\underbrace{\frac{\sum_jw_jv_j}{\sum_jw_j}}_{\text{最后再归一化}}.
+$$
+
+本节用到的核心不是某个特殊技巧，而是**分配律让公共分母可以留到最后**。
+
+<a id="tiling"></a>
+## 3. 第二步变形：为什么可以分块累加
+
+现在假设我们一次只处理两个 token。
+
+### 3.1 第一块：A、B
+
+$$
+Z_1=2+1=3,\qquad
+U_1=2\times10+1\times20=40.
+$$
+
+算完之后，只记住 **3 和 40**。暂时不做除法，接着看下一块。
+
+### 3.2 第二块：C、D
+
+$$
+Z_2=4+1=5,\qquad
+U_2=4\times30+1\times40=160.
+$$
+
+把新贡献加到旧总和：
+
+$$
+Z=3+5=8,\qquad U=40+160=200.
+$$
+
+最后 $O=200/8=25$，与之前相同。
+
+| 进度 | 已处理的 token | 累计权重 Z | 累计加权结果 U |
+| --- | --- | ---: | ---: |
+| 开始 | 无 | 0 | 0 |
+| 第一块后 | A、B | 3 | 40 |
+| 第二块后 | A、B、C、D | 8 | 200 |
+
+表格是为了展示过程；计算时只需保留当前那一行状态，不需要存下整张表。
+
+### 3.3 为什么分组后结果没变：加法结合律
+
+原来的分子是：
+
+$$
+20+20+120+40.
+$$
+
+分块以后是：
+
+$$
+(20+20)+(120+40).
+$$
+
+这一步只改变括号，依据是**加法结合律**：
+
+$$
+(a+b)+c=a+(b+c).
+$$
+
+分母也是同样的道理：$(2+1)+(4+1)=8$。
+
+所以，这里的“分块”不改变数学任务，只改变了**先把哪些项加在一起**。不必等全部数据同时到齐，才能开始求和。
+
+### 3.4 交换律在这里起什么作用
+
+**加法交换律** $a+b=b+a$ 允许调整求和项的顺序。例如先处理 C、D，再处理 A、B，最终的两份总和仍然相同。
+
+但必须一起移动的是对应的“权重与 value”：$4\times30$ 仍然是 $4\times30$，不能只移动权重，变成 $4\times10$。对固定 query，允许参与计算的 token 集合也不能因此改变。
+
+因此可以分清：
+
+- **结合律**：允许重新分组。这是顺序分块累加直接用到的规则。
+- **交换律**：允许重新排序。本例不需要换顺序也能分块。
+- **分配律**：允许提取公共因子，让最终除法延后。
+
+### 3.5 为什么不能把两块的输出直接平均
+
+假如第一块先算自己的平均值，结果是 $40/3$；第二块自己的平均值是 $160/5=32$。
+
+直接平均两者会得到：
+
+$$
+\frac{40/3+32}{2}=\frac{68}{3}\approx22.67.
+$$
+
+不是 25。原因是两块的权重总和分别为 3 和 5，第二块本来就应占更大份额，而不是各占一半。
+
+正确的合并是：
+
+$$
+\frac38\times\frac{40}{3}
++\frac58\times\frac{160}{5}
+=\frac{40+160}{8}=25.
+$$
+
+可见，“只保存每块的平均值”不够；还需要知道它代表多大的总权重。直接保存分子 U 和分母 Z，就保留了这些信息。
+
+到这里，我们已解决第一个问题：**不知道最终概率，也能分块计算最终的加权结果。**
+
+<a id="stable"></a>
+## 4. 数太大怎么办：为什么减最大值
+
+上面的分块方法在数学上已经成立。但还没解决计算机的数值范围问题。
+
+### 4.1 权重来自指数，可能特别大
+
+实际 softmax 的权重是：
+
+$$
+w_j=e^{s_j}.
+$$
+
+$s_j$ 是 score。指数增长很快，计算机能表示的浮点数却有上限。例如直接在常用 FP32/FP64 中计算 $e^{1000}$ 会溢出。
+
+于是我们希望：把所有权重一起缩小，但不改变最后的加权平均。
+
+### 4.2 所有权重一起除以 4，会发生什么
+
+继续用原来的数：
+
+$$
+[2,1,4,1]/4=[1/2,1/4,1,1/4].
+$$
+
+新的权重总和：
+
+$$
+\frac24+\frac14+\frac44+\frac14=2.
+$$
+
+新的加权结果总和：
+
+$$
+\frac24\times10+\frac14\times20+\frac44\times30+\frac14\times40
+=5+5+30+10=50.
+$$
+
+最后仍然得到 $50/2=25$。
+
+为什么？分子和分母一起除以了 4，**比值没有变**：
+
+$$
+\frac{U/4}{Z/4}
+=\frac U4\times\frac4Z
+=\frac UZ.
+$$
+
+第一步把“除以一个分数”改成“乘以它的倒数”，第二步约去公共因子。这要求相关分母非零；本例的权重都是正数，所以 Z 大于 0。
+
+更一般地，对同一个正数 $c$：
+
+$$
+\frac{\sum_j(w_j/c)v_j}{\sum_jw_j/c}
+=\frac{(1/c)U}{(1/c)Z}
+=\frac UZ.
+$$
+
+这里提取 $1/c$ 又用到了**分配律**。注意必须缩放所有权重，而且分子分母一起缩放。
+
+### 4.3 缩小指数权重，为什么写成“score 减 max”
+
+这一步使用**指数法则**：
+
+$$
+e^{a-b}=\frac{e^a}{e^b}.
+$$
+
+如果我们把所有 scores 都减去同一个数 m，就相当于把所有指数权重除以同一个 $e^m$：
+
+$$
+e^{s_j-m}=\frac{e^{s_j}}{e^m}.
+$$
+
+上一节已经证明，这不会改变最终加权平均。
+
+那为什么选最大 score？因为取 $m=\max_j s_j$ 后，每个 $s_j-m\leq0$，所以：
+
+$$
+0<e^{s_j-m}\leq1.
+$$
+
+指数结果不再特别大。实际浮点计算中极小项可能下溢为 0，但不会发生大正指数导致的溢出。
+
+例如 scores 为 $[1000,1001]$，先减去 1001，变成 $[-1,0]$，再求指数即可。**计算时必须先减再取指数；不是先算出已经溢出的指数，再去除。**
+
+### 4.4 现在只剩一个问题
+
+如果已经知道整行最大值，事情很简单。
+
+但分块时，第一块还不知道第二块会出现什么。第一块可能先用了一个较小的 max，第二块到来后才发现 max 应该更大。
+
+**旧的累计结果已经缩放过一次。换了 max，怎么修正它们？**
 
 <a id="online"></a>
-## 5. Online Softmax：从例子推到公式
+## 5. 最大值改变后：为什么旧结果要 rescale
 
-现在把 4 个 key/value 分成两块：A 是位置 1、2；B 是位置 3、4。固定同一个 query，只依次看到 A 和 B。
+这一节仍用同一组权重和 values。先把对应的 scores 补出来：
 
-### 5.1 处理 A：保留三类状态
+$$
+S=[\ln2,0,\ln4,0].
+$$
 
-块 A 的 scores 为 $[\ln2,0]$，因此：
+这里的 $\ln2$ 就是“以 e 为底，取指数后得到 2 的那个数”，所以 $e^{\ln2}=2$；同理 $e^{\ln4}=4$，$e^0=1$。引入对数只是为了让前后的例子完全对应。
+
+### 5.1 第一块先用自己的最大值
+
+第一块 scores 是 $[\ln2,0]$，最大值为 $m=\ln2$。
+
+减去 m，相当于把原权重 $[2,1]$ 一起除以 $e^m=2$：
+
+$$
+[2,1]/2=[1,1/2].
+$$
+
+现在累计的是**缩放后的**两份总和。为区别于之前的 U、Z，给它们记作 a、l：
+
+$$
+l=1+1/2=1.5,\qquad a=1\times10+(1/2)\times20=20.
+$$
+
+目前保存三个量：
+
+| 状态 | 含义 | 第一块后 |
+| --- | --- | ---: |
+| m | 已见 scores 的最大值 | $\ln2$ |
+| l | 以当前 m 为基准的指数权重总和 | 1.5 |
+| a | 用同一组缩放权重得到的加权结果总和 | 20 |
+
+原来的 Z 是 3，U 是 40；现在 l 是 1.5，a 是 20。它们都除以了 2，所以比值仍相同。
+
+### 5.2 第二块让最大值变大了
+
+第二块 scores 是 $[\ln4,0]$，因此已见的最大值变为 $m'=\ln4$。
+
+新的统一基准是“所有原权重除以 4”。但旧结果是“除以 2”得到的，不能和新基准的数字直接相加。
+
+看一个旧权重 x：
+
+$$
+\underbrace{x/4}_{\text{现在想要的}}
+=\underbrace{x/2}_{\text{已经算过的}}\times\frac12.
+$$
+
+因此，不用回头把第一块重算一遍；把第一块的两份总和再乘 $1/2$ 即可：
+
+$$
+l_{\text{old, new scale}}=1.5\times0.5=0.75,
+$$
+
+$$
+a_{\text{old, new scale}}=20\times0.5=10.
+$$
+
+这里再次使用分配律。例如：
+
+$$
+0.5\times(1\times10+0.5\times20)
+=(0.5\times1)\times10+(0.5\times0.5)\times20.
+$$
+
+**缩放整份累计值，等价于缩放它代表的每一个旧贡献。** 正因为有这个等价关系，才不需要保存并逐个修改旧权重。
+
+### 5.3 加入第二块的新贡献
+
+第二块原权重 $[4,1]$ 除以 4 后为 $[1,0.25]$：
+
+$$
+l_{\text{block 2}}=1+0.25=1.25,
+$$
+
+$$
+a_{\text{block 2}}=1\times30+0.25\times40=40.
+$$
+
+现在新旧两部分已经在同一个尺度上，可以相加：
+
+$$
+l'=0.75+1.25=2,\qquad a'=10+40=50.
+$$
+
+所有块结束，最后再除：
+
+$$
+O=a'/l'=50/2=25.
+$$
+
+把过程放在一起看：
+
+| 进度 | 缩放基准 | l | a |
+| --- | --- | ---: | ---: |
+| 第一块算完 | 原权重除以 2 | 1.5 | 20 |
+| 旧状态换尺度 | 原权重除以 4 | 0.75 | 10 |
+| 加入第二块后 | 原权重除以 4 | 2 | 50 |
+
+这就是 rescale：**不是修改原来的 value，而是调整它在累计结果中使用的权重尺度。**
+
+### 5.4 把 0.5 推广成一般系数
+
+旧权重除以 $e^m$，新权重应除以 $e^{m'}$。因此旧贡献需要再乘：
+
+$$
+\alpha=\frac{e^m}{e^{m'}}=e^{m-m'}.
+$$
+
+第一个等式来自“旧的除数 / 新的除数”，第二个等式来自指数法则。对任何旧 score，都有：
 
 $$
 \begin{aligned}
-m_A&=\ln2,\\
-\exp(S_A-m_A)&=[1,1/2],\\
-\ell_A&=1+1/2=3/2,\\
-\widetilde O_A&=[1,0]+\tfrac12[0,2]=[1,1].
+e^{s-m'}
+&=e^{(s-m)+(m-m')}\\
+&=e^{s-m}\,e^{m-m'}\\
+&=\alpha e^{s-m}.
 \end{aligned}
 $$
 
-如果此时结束，归一化输出是 $[2/3,2/3]$。但我们还没看到 B，所以不能把它当成最终输出。
+第一步在指数里加减同一个 m；第二步使用 $e^{x+y}=e^xe^y$；最后把公共系数记为 $\alpha$。
 
-我们保留 $m_A,\ell_A,\widetilde O_A$，而不是保留 A 的所有概率。对于一个 query，这分别是一个标量、一个标量和一个长度为 $d$ 的向量。
-
-### 5.2 处理 B：新最大值出现了
-
-块 B 的 scores 为 $[\ln4,0]$，全局最大值从 $\ln2$ 变为 $\ln4$。
-
-先别急着相加。A 的旧指数是相对于 $\ln2$ 算的，B 的新指数是相对于 $\ln4$ 算的，它们目前不在同一个尺度上。
-
-对 A 中任一 score $s$，有：
-
-$$
-e^{s-m_{\text{new}}}
-=e^{s-m_{\text{old}}}\,e^{m_{\text{old}}-m_{\text{new}}}.
-$$
-
-因此所有旧贡献只需共同乘一个系数：
-
-$$
-\alpha=e^{\ln2-\ln4}=1/2.
-$$
-
-这就是 rescale。这里**不是把 value 向量改掉**，也不是发现前一块算错了，而是把“以旧 max 为基准的指数权重”换到新基准。
-
-### 5.3 分母和分子一起 rescale
-
-先更新指数和：
-
-$$
-\ell_{\text{new}}
-=\underbrace{\tfrac12\cdot\tfrac32}_{\text{旧块换尺度}}
-+\underbrace{(1+\tfrac14)}_{\text{新块贡献}}
-=2.
-$$
-
-再更新输出分子：
+所有旧项的 $\alpha$ 都相同，因此能从总和中提出：
 
 $$
 \begin{aligned}
-\widetilde O_{\text{new}}
-&=\underbrace{\tfrac12[1,1]}_{\text{旧块换尺度}}
-+\underbrace{[3,1]+\tfrac14[2,4]}_{\text{新块贡献}}\\
-&=[4,5/2].
+\sum_{\text{旧项}}e^{s_j-m'}v_j
+&=\sum_{\text{旧项}}\alpha e^{s_j-m}v_j\\
+&=\alpha\sum_{\text{旧项}}e^{s_j-m}v_j\\
+&=\alpha a.
 \end{aligned}
 $$
 
-最后才归一化：
+分母同理变为 $\alpha l$。这就从逐项的指数关系，推到了“只需修改两个累计量”。
 
-$$
-O=\frac{[4,5/2]}{2}=[2,1.25].
-$$
+### 5.5 现在再看递推公式
 
-和普通 attention 一致。
-
-![同一组数据的合并：A 的 m、l 和输出分子，经 alpha=1/2 调整后与 B 的贡献相加，得到相同输出。](../assets/rescale.svg)
-
-| 处理进度 | Running max $m$ | 指数和 $\ell$ | 输出分子 $\widetilde O$ | 若此刻归一化 |
-| --- | --- | --- | --- | --- |
-| 初始化 | $-\infty$ | 0 | $[0,0]$ | 尚未定义 |
-| A 后 | $\ln2$ | $3/2$ | $[1,1]$ | $[2/3,2/3]$ |
-| A+B 后 | $\ln4$ | 2 | $[4,5/2]$ | $[2,1.25]$ |
-
-### 5.4 为什么每块单独 softmax，再平均不对
-
-A 的局部归一化输出是：
-
-$$
-O_A=[2/3,2/3].
-$$
-
-B 的局部归一化输出是：
-
-$$
-O_B=\frac{4[3,1]+[2,4]}5=[14/5,8/5].
-$$
-
-若直接取平均：
-
-$$
-\frac{O_A+O_B}{2}=[26/15,17/15]\approx[1.7333,1.1333].
-$$
-
-这不是 $[2,1.25]$。错误在于：两块在全局 softmax 中的总概率分别是 $3/8$ 和 $5/8$，而不是各占一半。正确的局部输出合并是：
-
-$$
-O=\tfrac38O_A+\tfrac58O_B.
-$$
-
-但只存局部归一化输出 $O_A,O_B$，并不知道这些块权重。Online softmax 保留的状态恰好补上了缺失信息，同时使用减 max 的表示维护数值稳定性。
-
-### 5.5 一般递推公式
-
-对一个 query，已经处理过的 keys 构成集合 $A$。状态的含义是：
-
-$$
-m=\max_{j\in A}s_j,\qquad
-\ell=\sum_{j\in A}e^{s_j-m},\qquad
-\widetilde O=\sum_{j\in A}e^{s_j-m}v_j.
-$$
-
-读入新块 $B$ 后：
+处理新块时：
 
 $$
 \begin{aligned}
-m'&=\max(m,\max_{j\in B}s_j),\\
+m'&=\max(m,\text{新块的最大 score}),\\
 \alpha&=e^{m-m'},\\
-\ell'&=\alpha\ell+\sum_{j\in B}e^{s_j-m'},\\
-\widetilde O'&=\alpha\widetilde O+\sum_{j\in B}e^{s_j-m'}v_j.
+l'&=\alpha l+\sum_{\text{新块}}e^{s_j-m'},\\
+a'&=\alpha a+\sum_{\text{新块}}e^{s_j-m'}v_j.
 \end{aligned}
 $$
 
-初始化为 $m=-\infty,\ell=0,\widetilde O=0$；第一个包含有效元素的块对应旧贡献系数为 0。全部处理完后 $O=\widetilde O/\ell$。
+每一行都有具体作用：先选共同基准；把旧结果换尺度；加上新权重；加上新加权结果。第一块可以直接按自己的最大值初始化，后续块重复这些步骤，最后返回 $a/l$。
 
-为什么它始终正确？把旧分子乘上 $\alpha$ 后，就得到 $\sum_{j\in A}e^{s_j-m'}v_j$；再加新分子，正好是 $A\cup B$ 的完整分子。分母完全同理。无需保存旧 scores，也没有舍弃旧 token 的贡献。
+若新块最大值没超过旧 max，那么 $m'=m$，所以 $\alpha=e^0=1$，旧结果无需改变尺度。
 
-若同时处理 $B_r$ 个 query，$m,\ell$ 变成长度为 $B_r$ 的向量，$\widetilde O$ 变成 $B_r\times d$ 的矩阵；每一行独立使用同样的规则。
+我们得到的这种逐块更新方法就是这里要理解的 online softmax：边读新数据边更新统计量，不要求已经见过完整一行。相关背景见 [Online normalizer 论文](https://arxiv.org/abs/1805.02867) 与 [FlashAttention-2 §3.1](https://tridao.me/publications/flash2/flash2.pdf)。
 
-### 5.6 它算的是 online normalizer，不是提前确定所有概率
+<a id="memory"></a>
+## 6. 从一个数到矩阵，再到 GPU
 
-只维护 $m,\ell$ 就能得到最终 normalizer，但如果你要求返回整行的所有 softmax 概率，仍然需要保留或重新访问 scores，并写出那一整行概率。
+### 6.1 Value 变成向量，前面的推导还成立吗
 
-Attention 更有利的地方是：我们通常只要 $PV$，不需要把 $P$ 返回。把输出分子也纳入状态，才能在消费每个 tile 后丢弃它。在线 normalizer 的背景见 [Milakov 与 Gimelshein 的论文](https://arxiv.org/abs/1805.02867)；与输出累积结合的写法见 [FA2 §3.1](https://tridao.me/publications/flash2/flash2.pdf)。
-
-**这一节的结论：** 保留下来的不是“过去每个概率”，而是“足够计算最终加权和的统计量”。数学结果相同不等于浮点实现逐 bit 相同，原因见第 11 节。
-
-<a id="forward"></a>
-## 6. Causal mask 与完整前向流程
-
-### 6.1 Causal mask 改的是可见 pair，不是每个 token 的 K/V 长度
-
-把前面的 query 看作序列中第 3 个位置的 query。它能看位置 1、2、3，不能看未来位置 4。
-
-Keys 和 values 仍然各有 4 个向量，每个向量仍有 2 个数。变化的是这个 query 对位置 4 的访问权重：
-
-$$
-S_{\text{masked}}=[\ln2,0,\ln4,-\infty],\qquad
-P=[2/7,1/7,4/7,0].
-$$
+成立。假如某个 value 是 $[10,100]$，概率为 0.25，那么它的贡献是 $[2.5,25]$。每个坐标分别经历乘法与加法。
 
 因此：
 
 $$
-O_{\text{causal}}
-=\frac{2[1,0]+[0,2]+4[3,1]}7
-=[2,6/7]\approx[2,0.8571].
+c(\mathbf u+\mathbf v)=c\mathbf u+c\mathbf v
 $$
 
-用分块法再核对一次：A 不变，B 的指数变为 $[1,0]$，于是：
+仍然成立：这是标量对向量加法的分配律。a 从一个数变成一个向量，l 和 m 对这个 query 仍各是一个数；最后 a 的每个分量除以同一个 l。
+
+如果同时处理多个 queries，就为每一行分别维护 m、l 和一个输出累积向量。不同 query 行的分母通常不同，不能跨行随便提取同一个分母。
+
+### 6.2 矩阵乘法不能随意交换顺序
+
+先看一个反例：
 
 $$
-\ell'=\tfrac12\cdot\tfrac32+1=7/4,\qquad
-\widetilde O'=\tfrac12[1,1]+[3,1]=[7/2,3/2].
+A=\begin{bmatrix}1&1\\0&1\end{bmatrix},\qquad
+B=\begin{bmatrix}1&0\\1&1\end{bmatrix}.
 $$
 
-相除仍得到 $[2,6/7]$。注意不能把被遮挡 score 设为 0，因为 $e^0=1$；使用 $-\infty$ 才让其指数贡献为 0。
-
-整个 score tile 都不可见时可以跳过；如果 tile 跨越 causal 边界，就在块内做元素级 mask。
-
-### 6.2 一个需要明确处理的边界：整行都被 mask
-
-如果一行没有任何有效 key，softmax 的数学表达式是 $0/0$，并没有自然定义。直接算 $-\infty-(-\infty)$ 还会产生 NaN。
-
-本教程代码明确约定：这种行返回零输出、LSE 为 $-\infty$，梯度贡献为零。这是为了让教学代码行为可预测而选择的约定，不是宣称所有框架都采用同一策略。
-
-### 6.3 Q-block 常驻的教学伪代码
-
-```python
-for each query block Qi:
-    m = -inf       # one value per query row
-    l = 0         # one value per query row
-    acc = 0       # one output vector per query row
-
-    for each key/value block Kj, Vj:
-        scores = Qi @ Kj.T / sqrt(d)
-        apply_mask(scores)
-
-        m_new = max(m, rowmax(scores))
-        alpha = exp(m - m_new)
-        weights = exp(scores - m_new)
-
-        l = alpha * l + rowsum(weights)
-        acc = alpha[:, None] * acc + weights @ Vj
-        m = m_new
-
-    Oi = acc / l[:, None]
-    LSEi = m + log(l)
-```
-
-这是数学流程，省略了整行 mask 的保护逻辑、同步和资源分配。完整代码在 [attention_numpy.py](../examples/attention_numpy.py)。变量 `weights` 不是最终概率，只是在当前 max 尺度下的未归一化权重。
-
-真正的 kernel 将 tile 计算、统计更新和输出累积融合起来；NumPy 的每个表达式仍可能分配数组并调用独立的计算例程。**写出 Python 分块循环，不等于实现了 GPU FlashAttention。**
-
-<a id="cost"></a>
-## 7. 省显存、少搬数据、少计算，是三件事
-
-### 7.1 首先分开三个问题
-
-| 问题 | 衡量的对象 | 分块 attention 的变化 |
-| --- | --- | --- |
-| 峰值存储 | 某一时刻需要保留多少数据 | 不再要求保留完整 $S/P$ |
-| I/O 流量 | 整个计算过程读写了多少数据 | 避免全局 $S/P$ 的存取，但仍读取输入块 |
-| 计算量 | 执行了多少运算 | Dense pairwise 计算仍是二次量级；反向还会重算 |
-
-没有 $N\times N$ 张量落 HBM，不代表“只计算了 $N$ 个 pair”，也不代表 HBM 流量一定随 $N$ 线性增长。
-
-### 7.2 FLOPs 为什么仍是二次的
-
-在无 mask 的 self-attention 中，仍有 $N^2$ 个 query-key pair。$QK^\top$ 和 $PV$ 都具有 $O(N^2d)$ 的计算量。按一次乘法加一次加法计为 2 FLOPs，两次矩阵乘法合计约 $4N^2d$，还没有计入 softmax 等操作。
-
-Causal attention 可以跳过一部分未来 pair，大约减少一半 pairwise 工作，但渐近量级仍是 $O(N^2d)$。
-
-### 7.3 存储为什么不再需要二次中间矩阵
-
-对完整 attention 调用，Q/K/V/O 各自是 $O(Nd)$；行统计量是 $O(N)$。临时 score/probability tile 与块大小有关，而不是一个始终驻留的全局 $N\times N$ 张量。
-
-所以常说“attention 显存从二次变为线性”，更准确的理解是：去掉了二次规模的 attention 中间状态，在固定 head dimension 下，输入、输出及保存状态随序列长度线性增长。它不是对整个训练进程的显存保证，参数、优化器状态、MLP activation 等仍需要另外计算。
-
-### 7.4 K/V 重复读取，为什么仍然能少搬
-
-下面是**原创的简化逻辑流量估算，不是实测 HBM 流量**。假设：
-
-- 单 head、无 causal mask，$N=4096,d=128$。
-- Q-block 行数 $B_r=256$，因此有 16 个 Q blocks。
-- 每个 Q block 处理完全部 K/V 才写最终输出。
-- 忽略 L2 复用、padding、统计量、转置、寄存器溢出及 dtype 差异。
-- 所有流量先以“元素个数”计。
-
-普通路径仅写/读 $S/P$ 就有：
+把行与列分别点乘，可以得到：
 
 $$
-4N^2=67,108,864\text{ 个元素}.
+AB=\begin{bmatrix}2&1\\1&1\end{bmatrix},\qquad
+BA=\begin{bmatrix}1&1\\1&2\end{bmatrix}.
 $$
 
-再简化为 Q/K/V 各读一次、O 写一次：
+例如左上角：AB 对应 $1\times1+1\times1=2$，BA 对应 $1\times1+0\times0=1$。两者不相等。一般来说，矩阵乘法**没有交换律**。
+
+但在维度匹配时，矩阵乘法仍有：
+
+- 结合律：$(AB)C=A(BC)$，换括号，不换矩阵顺序。
+- 分配律：$A(B+C)=AB+AC$。
+
+因此，如果表达式只是 $(QK^\top)V$，确实可以按结合律改为 $Q(K^\top V)$。但实际 attention 中间插入了非线性的 softmax：
 
 $$
-T_{\text{standard}}\approx4N^2+4Nd=69,206,016.
+O=\operatorname{softmax}(QK^\top/\sqrt d)V.
 $$
 
-分块路径中，所有 Q blocks 合计读取 $Nd$；每个 Q block 都读取全部 K/V，总计 $2(N/B_r)Nd$；O 写出 $Nd$：
+这里 Q、K、V 分别把多个 query、key、value 按行排列；$K^\top$ 是 K 的转置，d 是每个 query/key 向量的长度，softmax 分别作用于每一行 scores。
 
-$$
-\begin{aligned}
-T_{\text{tiled}}
-&\approx2Nd+2\frac{N^2d}{B_r}\\
-&=1,048,576+16,777,216\\
-&=17,825,792.
-\end{aligned}
-$$
+不能把 softmax 当作不存在，直接跨过去改括号。FlashAttention 做的是前面已经证明的**分块统计与合并**，不是交换 Q、K、V 的乘法顺序，也不是把 softmax 分发到每块后直接相加。
 
-在这个模型里，约是 $3.88\times$ 的流量差异。若都按 2 bytes/元素换算，是约 132 MiB 对 34 MiB。**这不意味着 latency 必然快 $3.88\times$。**
+### 6.3 这为什么能省下大中间矩阵
 
-节约的来源不是 K/V 从此只读一次，而是用较小输入的重复访问，替代了完整 score/probability 中间结果的存取。
+假设有 N 个 queries，每个 query 都看 N 个 keys。显式生成全部 scores 或概率，就各需要一张 $N\times N$ 的表。
 
-### 7.5 序列越长，倍数差距会无限增加吗
+但前面已经说明：一个 query 最后只需要自己的 m、l 和累积向量 a，不需要把所有概率同时留下来。
 
-在上面固定 $B_r,d$ 的模型中，主导项分别是 $4N^2$ 和 $2N^2d/B_r$。因此：
+所以可以固定一小块 Q：读入一块 K/V，计算这块 scores，更新统计量和输出累积，然后用下一块覆盖临时空间。全部 K/V 处理完，再写最终输出。
 
-$$
-\frac{T_{\text{standard}}}{T_{\text{tiled}}}
-\longrightarrow\frac{2B_r}{d}.
-$$
+![固定 query 块，依次访问 key/value 块；网格表示逻辑配对，不表示必须存下完整矩阵。](../assets/tiling.svg)
 
-本例趋近于 4，而不是随 $N$ 无限增大。序列变长时，绝对节约的元素数可以增大，但倍数是另一个问题。
+图里每个小区域是一块 query-key 配对。它们都需要参与计算，但**参与计算不等于必须一直保存结果**。
 
-原始论文给出的两级存储模型还显式引入片上容量 $M$，其中 $M$ 按可容纳的元素数衡量：在其假设范围内，标准 attention 的 HBM 访问量为 $\Theta(Nd+N^2)$，FlashAttention 为 $\Theta(N^2d^2/M)$。不要把这个 I/O 结论误读成计算复杂度变为线性，也不要忽略 $M$ 的适用条件。[FA1 §3.2](https://arxiv.org/html/2205.14135v2#S3.SS2)
+### 6.4 为什么不只是省空间，还可能更快
 
-### 7.6 真正做 benchmark 时记录什么
+GPU 的大容量显存 HBM 和计算单元附近的寄存器、shared memory，处在不同的存储层级。
 
-至少记录 GPU、软件版本、dtype、batch、head 数、query/key 长度、head dimension、mask、dropout 和实际执行的 backend。完成 warmup，使用能处理 GPU 异步执行的计时方式，分别报告 forward、forward+backward、峰值显存与端到端训练时间。
+在一种未融合的实现里，完整 S/P 会在矩阵乘法、softmax、矩阵乘法之间被写出和读入。FlashAttention 把一块数据的这些步骤组织在一起，让中间 tile 在片上被及时使用，减少大型中间结果的显存读写。[FlashAttention 原论文](https://arxiv.org/abs/2205.14135)
 
-尤其注意：现代 attention API 可能已经选择融合后端。不能只按函数名就把一个实现叫“普通基线”。本文不提供未实际测量的性能曲线。
+![普通流程显式传递完整 S/P；分块融合流程及时使用当前 tile，并保留累计状态。](../assets/dataflow.svg)
+
+可以把原理分成两半理解：
+
+- **数学允许这样算**：前面用分配律、结合律和指数法则证明，不存完整 P 也能得到相同输出。
+- **硬件让这样算有价值**：合适的 tile 和融合方式减少数据在不同存储层级之间来回搬运。
+
+它没有跳过所有 query-key 配对，因此 dense attention 的主要计算量仍是二次规模。也不是 K/V 从此只读一次：不同 Q 块仍可能再次读取它们。完整流量账单见[进阶参考 §7](Advanced_Notes_CN.md#cost)。
 
 <a id="cpu"></a>
-### 7.7 CPU 对照：cache blocking、packing 与融合
+## 7. CPU 有没有同样的优化
 
-**CPU 确实有类似优化。共同目标是：数据搬到更近、更快的存储后，多用几次，再换下一块。** 但 CPU 的缓存管理和 GPU 的 shared-memory 编程不是同一套机制，不能简单替换硬件名词。
+有。相同的出发点是：**把一份数据搬近以后，尽量多用几次。**
 
-#### A. 哪些概念对应，哪些不能直接画等号
+例如计算两个点积 $[2,3]\cdot[5,7]$ 和 $[2,3]\cdot[11,13]$，它们都需要 $[2,3]$。与其很晚才回来再次使用这份数据，不如把需要它的计算安排得更近，争取在寄存器或缓存里直接复用。
 
-| 关注点 | 典型 CPU 实现 | 本文讨论的 GPU FlashAttention |
+CPU 的高性能矩阵乘法会利用寄存器分块、cache blocking，有时还把数据整理到适合连续读取的布局中，称为 packing。[GotoBLAS/BLIS 逐步教程](https://github.com/flame/how-to-optimize-gemm/wiki)
+
+| 同一个问题 | CPU 上常见的做法 | GPU FlashAttention 中的做法 |
 | --- | --- | --- |
-| 大容量存储 | 主内存 DRAM | 显存 HBM；HBM 本身也是 DRAM 的一种 |
-| 片上数据复用 | L1/L2，部分架构还有共享的末级缓存；寄存器保存微块累积 | 寄存器、shared memory；也会利用硬件缓存 |
-| 谁决定缓存驻留 | 常规 load/store 的 cache line 填充与替换主要由硬件管理；软件通过访问顺序、布局、分块影响命中率 | kernel 可以显式安排 shared-memory tile 的装入与复用；寄存器还受编译器分配影响 |
-| 分块的约束 | 缓存容量与冲突、寄存器数、地址转换、线程共享资源 | 每个 SM 的寄存器/shared-memory 容量、并行度、同步等 |
-| 计算复用 | 小输出块留在寄存器，用 SIMD 向量指令等反复更新 | 使用 SIMT 线程组织、Tensor Core 等执行 tile 运算 |
-| 融合的目的 | 少生成、少反复扫描临时数组，改善跨算子的局部性 | 少让大型中间张量落到 HBM，并减少部分 kernel 边界开销 |
+| 怎么复用已经读入的数据 | 安排循环、数据布局和分块，利用缓存与寄存器 | 安排 tile 装入寄存器/shared memory 后反复使用 |
+| 怎么减少临时结果的搬运 | 融合受支持的运算，缩短临时数据的使用间隔 | score tile 产生后立即更新 softmax 状态和输出累积 |
+| 谁决定数据是否留在缓存 | 常规缓存的填充与替换主要由硬件管理 | shared memory 可由 kernel 显式组织；GPU 也有硬件缓存 |
 
-这里是角色对照，不是硬件结构一一对应。CPU cache 通常用 SRAM 实现，但它不是 CUDA 风格、可直接按地址分配的 shared memory；GPU 也不是只有软件管理存储。CPU 缓存阻塞和寄存器微块的经典分析见 [Goto 与 van de Geijn 的论文 §4、§6](https://www.cs.utexas.edu/~pingali/CSE392/2011sp/lectures/a12-goto.pdf)。
+CPU cache 和 GPU shared memory 不是同一个机制。这里比较的是优化思路，不是说硬件可以一一替换。
 
-#### B. CPU 分块为什么有用：先看一个 2×2 输出块
+还要分清：**矩阵乘法内部已经做分块，不代表整段 attention 已经融合。** 如果程序仍要求两个矩阵乘法之间返回完整 S/P，这些中间结果依然存在。Online softmax 则允许连同归一化和输出累积一起重新组织。
 
-考虑矩阵乘法 $C=AB$。不要一次把一个 $C_{ij}$ 完全算完，再开始下一个；也可以同时累积一个 $2\times2$ 输出块。对某个固定的归约下标 $k$，假设：
+CPU 也能使用相同递推式；oneDNN 就提供了有特定支持条件的优化 CPU SDPA 推理实现。[oneDNN 文档](https://uxlfoundation.github.io/oneDNN/dev_guide_graph_sdpa.html)
 
-$$
-A_{i:i+2,k}=[2,3]^\top,\qquad B_{k,j:j+2}=[5,7].
-$$
-
-它对输出块的贡献是外积：
-
-$$
-\begin{bmatrix}2\\3\end{bmatrix}[5,7]
-=\begin{bmatrix}10&14\\15&21\end{bmatrix}.
-$$
-
-从数据依赖看，只需要这 4 个输入数，就能更新 4 个输出：2 和 3 各使用两次，5 和 7 也各使用两次。让输出微块保留在寄存器中，再对下一个 $k$ 累加，就能把这份复用落实到执行过程。这个小例子展示的是复用机会，不是保证某个编译器恰好发出 4 次 load，更不是 DRAM 读数测量。
-
-实际高性能 GEMM 还会在外层做更大的 cache blocking，并可能把分散或跨步访问的数据复制到连续的临时布局，这叫 **packing**。多一次复制并不一定更慢：若之后能反复、连续地读取该布局，复制成本就可能被摊薄。寄存器分块、SIMD、缓存分块和 packing 如何组合，可以顺着 [GotoBLAS/BLIS 作者团队的逐步教程](https://github.com/flame/how-to-optimize-gemm/wiki) 看；这里的 $2\times2$ 数字是本教程自拟。
-
-#### C. 如果 CPU 的矩阵乘法已经分块，为什么还需要 FlashAttention 的思路
-
-关键是区分两个优化范围：
-
-| 优化范围 | 能解决什么 | 不会自动解决什么 |
-| --- | --- | --- |
-| 单个 GEMM 内部的分块 | 高效计算 $QK^\top$ 或 $PV$，复用输入数据 | 若调用者要求返回完整 S/P，仍须产生这些结果 |
-| 整段 attention 的分块与融合 | 算完 score tile 就做 softmax 状态更新和输出累积 | 仍需设计高效微内核、数据布局与线程分工 |
-
-例如按三个独立步骤运行 `S = Q @ K.T`、`P = softmax(S)`、`O = P @ V`：即使两个 `@` 都由很好的 BLAS 实现，调用者仍然要求它们之间存在完整 S/P。BLAS 通常不会凭空知道“下一步是 softmax，而且最终只需要 PV”。
-
-Online softmax 提供了跨越这个边界的数学条件：无需等待完整 S/P，当前 tile 就能更新 $m,\ell,\widetilde O$。**CPU 同样可以使用这组递推式；GPU 特有的是如何把它高效映射到具体执行资源，而不是递推式本身。**
-
-CPU 也存在算子融合。比如 oneDNN 的 post-ops API 可以将受支持的后续运算附加到 primitive，以降低内存带宽压力；但这不代表任意一串算子都能自动融合，尤其不能把整行 softmax 当作普通逐元素函数随意拼接。[oneDNN post-ops 文档](https://uxlfoundation.github.io/oneDNN/dev_guide_attributes_post_ops.html)
-
-#### D. 一笔具体的 CPU 工作集账单
-
-仍取单 head、$N=4096,d=128$，这次为说明 CPU 工作集，**显式改用 FP32，即 4 bytes/元素**，并选择 $B_r=B_c=64$。这不同于 §7.4 的 2 bytes 与 $B_r=256$ 假设，不能混用两节的数字。
-
-先看显式保存的完整中间矩阵：一个 S 为 $4096^2\times4=64$ MiB，单独的 P 也是 64 MiB。两者同时保留共 128 MiB；若原地覆盖 S，则不是两份同时存在，但仍有完整的大矩阵被扫描。
-
-再看处理一个 tile 时的**简化活跃数据集合**：
-
-| 对象 | Shape | FP32 字节数 |
-| --- | --- | ---: |
-| 当前 Q tile | $64\times128$ | 32 KiB |
-| 当前 K tile | $64\times128$ | 32 KiB |
-| 当前 V tile | $64\times128$ | 32 KiB |
-| 输出累积 tile | $64\times128$ | 32 KiB |
-| Score tile | $64\times64$ | 16 KiB |
-| 未归一化权重 tile | $64\times64$ | 16 KiB |
-| 合计，不含统计量等 | — | **160 KiB** |
-
-以每元素 $b$ bytes 表示，这份估算是：
-
-$$
-W_{\text{tile}}
-\approx b\left(2B_rd+2B_cd+2B_rB_c\right).
-$$
-
-若 $m,\ell$ 也用 FP32，两者再加 $2\times64\times4=512$ bytes。这只是预算草图：没有计入 packing 缓冲、额外表达式临时数组、线程栈、双缓冲等；某些实现也可能原地复用 S/权重缓冲，减少空间。
-
-这里必须分清三件事：
-
-1. **160 KiB 是单个活跃 tile 集合，不是整个 attention 的总内存。** 完整 Q/K/V/O 此时各为 2 MiB，合计仍有 8 MiB；多线程工作区也可能增加占用。
-2. **160 KiB 不意味着一定装进 L1。** 要结合目标 CPU 的每级可用容量、共享线程、冲突和微块划分来设计；容量之和也不是缓存命中的保证。
-3. **128 MiB 对 160 KiB 不是速度比，也不是总内存缩减比。** 前者只统计全局 S/P，后者统计另一组局部对象。对比的意义是“不再跨算子保存整个概率空间，而只保留当前处理的数据”。
-
-此外，CPU 写一个临时数组不等于每次都立刻写到 DRAM；读取也可能命中缓存。因此 §7.4 的逻辑元素读写模型不能直接当成 CPU 实际内存流量。要判断性能，需要缓存/带宽等测量以及耗时，而不只是张量 shape。
-
-可运行 [cpu_working_set.py](../examples/cpu_working_set.py) 复算这笔账。脚本不分配大矩阵、不读硬件缓存信息，也不做性能测试；它同时打印 FP32 与 FP64 的预算，避免把本仓库 float64 教学代码与 FP32 算例混淆。
-
-```bash
-python examples/cpu_working_set.py
-```
-
-#### E. 现有 NumPy 示例为什么可能反而慢
-
-`numpy.matmul` 在适用时会使用优化过的 BLAS。因此，现有 dense 基线的两个大矩阵乘法并不是纯 Python 的朴素三重循环。[NumPy 官方文档](https://numpy.org/doc/stable/reference/generated/numpy.matmul.html)
-
-在此基础上，Python 级别的外层分块可能增加循环调度、许多小矩阵乘法调用和临时数组；较小 GEMM 也可能更难发挥底层库的效率。这是在解释可能出现的结果，**本教程没有通过计时声称哪个版本更快**。正确性测试只能说明两种计算方式输出一致，不能证明已经实现了好的 CPU cache 调度。
-
-优化的 CPU attention 并非只有理论可能性。oneDNN 文档明确列出了 CPU 上优化的 SDPA 推理实现，并列明 shape、runtime 与并行条件；这不等于所有 CPU、dtype、训练路径或框架调用都会命中该实现。[oneDNN SDPA 文档](https://uxlfoundation.github.io/oneDNN/dev_guide_graph_sdpa.html)
-
-如果之后补 CPU benchmark，应分别比较“同一 CPU 上的 dense 基线与优化 attention”，不要把“CPU 对 GPU”混成同一个问题。记录 CPU 型号、线程数、BLAS/后端、dtype、shape、mask、线程亲和性与 NUMA 条件；对齐语义后 warmup、多次计时，再讨论收益。
-
-**讲解时可以这样收束：CPU cache blocking 已经体现了‘搬来一块，多用几次’；FlashAttention 把这一思想延伸到整段 attention，并用 online softmax 解决跨块归一化的依赖。**
-
-<a id="backward"></a>
-## 8. 没有保存 P，Backward 怎么算
-
-训练需要计算 loss 对 Q/K/V 的梯度。假设来自后续层的梯度是 $G=\partial\mathcal L/\partial O$，下面用 `dO` 表示它。
-
-### 8.1 前向留下什么
-
-Q/K/V 等输入仍需可用；通常还保留 O，以及每个 query 行的 log-sum-exp：
-
-$$
-L_i=\log\sum_j e^{s_{ij}}=m_i+\log\ell_i.
-$$
-
-如果重新算出一个 score tile，就能恢复对应概率：
-
-$$
-P_{ij}=\exp(S_{ij}-L_i).
-$$
-
-在前面的无 mask 示例中：
-
-$$
-L=\ln4+\ln2=\ln8.
-$$
-
-重算位置 3 的 score 为 $\ln4$，得到 $p_3=e^{\ln4-\ln8}=1/2$；位置 4 的 score 为 0，得到 $p_4=1/8$。无需读取一张保存下来的全局概率矩阵。
-
-只额外保存少量统计量，不等于 backward 只需要这些统计量；输入、输出和上游梯度也在计算中发挥作用。重计算与保存状态的背景可对照 [FA1 §3.1 与附录 B](https://arxiv.org/html/2205.14135v2#S3.SS1)。
-
-### 8.2 Softmax 的反向为什么也能分块
-
-由 $O=PV$：
-
-$$
-dV=P^\top dO,\qquad dP=dO\,V^\top.
-$$
-
-对一行 softmax：
-
-$$
-dS_{ij}=P_{ij}\left(dP_{ij}-D_i\right),\qquad
-D_i=\sum_kP_{ik}dP_{ik}.
-$$
-
-看起来 $D_i$ 又需要完整的一行。关键是它可以从已经有的 O 和 dO 算出来：
-
-$$
-\begin{aligned}
-D_i
-&=\sum_k P_{ik}(dO_i\cdot V_k)\\
-&=dO_i\cdot\left(\sum_kP_{ik}V_k\right)\\
-&=dO_i\cdot O_i.
-\end{aligned}
-$$
-
-因此先算每行的标量 $D_i$，然后逐 tile 重构 P、计算 dP 和 dS。最后：
-
-$$
-dQ=dS\,K/\sqrt d,\qquad
-dK=dS^\top Q/\sqrt d.
-$$
-
-各个 tile 的梯度贡献要正确累加到 dQ/dK/dV；“可以分块”不意味着这些 reduction 自动消失。
-
-### 8.3 沿用同一例子，检查一行梯度
-
-选一个简单 loss：$\mathcal L=O_1$，即输出向量的第一个分量。所以 $dO=[1,0]$。
-
-已知 $O=[2,5/4]$：
-
-$$
-D=dO\cdot O=2,\qquad dP=dO\,V^\top=[1,0,3,2].
-$$
-
-因此：
-
-$$
-dS=P\odot(dP-D)
-=[-1/4,-1/4,1/2,0].
-$$
-
-这行梯度的元素和为 0，与“给整行 scores 加同一个常数不改变 softmax”的性质一致。
-
-进一步得到：
-
-$$
-\begin{aligned}
-dV&=\begin{bmatrix}1/4&0\\1/8&0\\1/2&0\\1/8&0\end{bmatrix},\\
-dK&=\begin{bmatrix}-1/4&0\\-1/4&0\\1/2&0\\0&0\end{bmatrix},\\
-dQ&=[3\ln2/(4\sqrt2),0].
-\end{aligned}
-$$
-
-测试代码会验证这些结果，并对随机小矩阵使用中央有限差分检查梯度。后者不是调用同一套梯度公式相互比较，而是实际扰动 Q/K/V、观察 loss 的变化。
-
-### 8.4 为什么重算可能反而更快
-
-重算不是免费操作，确实增加了运算。但矩阵运算可能高效使用计算单元，而保存、读取巨大的 P 会消耗带宽和显存。
-
-这是“多做部分计算，换取更少 I/O”的权衡，不是“重算总比读取便宜”的普遍定律。收益最终要由具体 shape、硬件和实现验证。
-
-<a id="versions"></a>
-## 9. FA2 和 FA3 改进了什么
-
-这一节只建立两代优化的心智模型，不是当前所有版本或支持矩阵的完整目录。
-
-### 9.1 FA2：工作如何分给 GPU
-
-FA2 的重点包括减少非矩阵运算、沿 query sequence 增加 thread-block 并行，以及改进 block 内 warp 分工、减少 shared-memory 通信。长序列配小 batch 时，仅沿 batch 和 head 分配任务可能不足以充分利用 GPU；独立的 query blocks 可以提供更多任务。[FA2 原论文](https://tridao.me/publications/flash2/flash2.pdf)
-
-这里的不同 blocks 是在**一张 GPU 内**调度到 SM 上，不等于 sequence parallelism 必须使用多张 GPU。
-
-还要区分两个容易都被叫作“rescale”的操作：
-
-| 操作 | 是否能统一留到最后 |
-| --- | --- |
-| 用 $\ell$ 把输出分子归一化成 O | 可以，本文一直保留 $\widetilde O$ |
-| 因为 max 改变，给旧贡献乘 $e^{m_{old}-m_{new}}$ | 不能直接省略；本文每次都对齐尺度 |
-
-所以“FA2 不再在循环里做任何 rescale”是不准确的。本文的块 B 中仍然必须出现 $\alpha=1/2$，否则无法得到正确结果。
-
-### 9.2 FA3：让不同硬件单元重叠工作
-
-FA3 针对 Hopper 利用异步 Tensor Core 指令与 TMA 等能力，通过 warp specialization 重叠搬运和计算，也安排矩阵乘法与 softmax 的交错执行。它还探索 FP8 路径及降低量化误差的方法。[FA3 作者说明](https://tridao.me/blog/2024/flash3/)
-
-不要把它简化成“只是异步拷贝”：softmax 的指数计算与矩阵乘法使用不同的执行资源，能否把它们合理重叠，也是重要问题。
-
-一个可以记住的总结：FA1 强调避免巨大中间矩阵的 I/O；FA2 进一步改善工作分配；FA3 利用 Hopper 的异步能力与低精度路径。它们不是三个互不相关的 attention 定义。
+这里比较的是执行思路，不是性能测量；实际收益还取决于数据规模、硬件和具体实现。需要具体缓存预算时，再看[进阶 CPU 对照与 160 KiB 算例](Advanced_Notes_CN.md#cpu)。
 
 <a id="practice"></a>
-## 10. 运行代码与自测
+## 8. 串起来、检查理解
 
-在 LLMExp 仓库的 `flashattention/` 目录运行：
+### 8.1 一张数学规则回顾表
 
-```bash
-python -m pip install -r requirements.txt
-python examples/attention_numpy.py
-python -m unittest discover -s tests -v
-```
+| 想做的事 | 使用的规则 | 必须保留的条件 |
+| --- | --- | --- |
+| 把公共分母放到最后 | 分配律；除法改为乘倒数 | 对同一 query，各项共享同一非零分母 |
+| 把许多项分成几块累加 | 加法结合律 | 不遗漏、不重复任何贡献 |
+| 调换求和项顺序 | 加法交换律 | 权重、value 和可见性保持正确对应 |
+| 所有权重共同缩小而输出不变 | 公共因子约分 | 分子分母使用同一个非零尺度 |
+| 把减 max 写成权重缩放 | $e^{a-b}=e^a/e^b$ | 对这些权重使用同一个 max 基准 |
+| 用一个系数调整旧累计量 | 指数法则与分配律 | 旧贡献统一乘 $e^{m-m'}$，分子分母都调整 |
 
-实现约定如下：
+上述等式首先是在实数算术下讨论的。计算机浮点加法会舍入，**结合律不保证逐 bit 成立**。例如令 $x=10^{16}$、$y=-10^{16}$、$z=1$，用 float64 逐步计算：
 
-| 接口或选项 | 行为 |
-| --- | --- |
-| `dense_forward` | 显式生成完整 scores/probabilities，用作数学基线 |
-| `blockwise_forward` | Q/K/V 分块，并返回 O、LSE 和可选 trace |
-| `blockwise_backward` | 使用 O、LSE 重构概率 tile 并累加梯度 |
-| `causal=True` | 仅支持 query/key 长度相等、位置从 0 对齐的方阵 causal 场景 |
-| `allowed_mask` | 布尔数组；`True` 表示允许访问，不能和某些 API 的 mask 约定混淆 |
-| 一行全部被 mask | 零输出、负无穷 LSE、零梯度贡献 |
-| dtype | 教学代码统一使用 float64，便于核对数学与有限差分 |
+- 先算 $x+y$，两项抵消为 0，再加 z，得到 1。
+- 先算 $y+z$，这里的 1 太小，舍入后仍得到 $-10^{16}$，再加 x，得到 0。
 
-传入一个完整的 `allowed_mask` 数组本身就占 $O(N_qN_k)$ 空间。它用于教学和测试任意可见性；真正要避免这笔空间时，应按 tile 生成结构化 mask。`causal=True` 的路径就是逐 tile 生成的。
+所以数学上相等的 $(x+y)+z$ 与 $x+(y+z)$，在有限精度计算中可能不同。这不是数学结合律失效，而是计算机每一步只保留有限的有效数字。因此实现比较需要允许微小数值误差；数学等价并不是逐 bit 一致的承诺。
 
-代码没有实现 dropout、GQA 调度、FP16/BF16 Tensor Core 运算或高性能 GPU kernel。`trace=True` 会复制状态供查看，应只用于小例子，不属于算法必要存储。
+### 8.2 三个自测问题
 
-### 10.1 先预测，再运行
-
-1. 把 key block size 改成 1、2、3、4，输出应该变吗？
-2. 给每个 score 加同一个常数，为什么输出不变？代码使用极大且彼此接近的 scores 检查稳定性。
-3. 如果新块的最大值更小，$\alpha$ 是多少？为什么旧结果不需要换尺度？
-4. 如果只 rescale 分母、忘记 rescale 输出分子，本例会怎样？
-5. 为什么分块方法可以不返回 P？如果调用方一定要求完整 attention map 呢？
+1. 第一块原本累计的是 $U=40$、$Z=3$，为什么只记住 $40/3$ 不够？
+2. 第二块让尺度从“除以 2”变成“除以 4”，为什么旧 a 要从 20 变成 10？如果只改 l 会得到什么？
+3. 为什么不能说“FlashAttention 就是利用矩阵乘法交换律改变顺序”？
 
 <details>
-<summary>展开参考答案</summary>
+<summary>展开答案</summary>
 
-1. 数学上不变，浮点加法顺序可能带来极小差异。测试使用数值容差而不是逐 bit 相等。
-2. 分子分母同乘一个因子会约掉；稳定 softmax 正是利用了这种不变性。
-3. $m'=m$，所以 $\alpha=e^0=1$。新块直接换到旧 max 的基准加入。
-4. 错误分子是 $[1,1]+[3.5,2]=[4.5,3]$；即使分母正确为 2，也会得到错误的 $[2.25,1.5]$。
-5. 调用方只需要 $PV$ 时可以边算边消费 P。若要求输出完整 dense P，输出本身就有 $N_qN_k$ 个元素，无法同时承诺不存这份结果。
+1. 比值丢掉了这块的权重总量。合并下一块时，不知道两个平均值应分别占多少份额。
+2. 同一个原始贡献，现在必须再缩小一半。分配律保证累计值乘 0.5 等价于每个旧贡献乘 0.5。若只改 l，旧 a 仍为 20，新块增加 40，最终会错误地得到 $(20+40)/2=30$。
+3. 一般矩阵乘法没有交换律。这里依赖的是求和的分组、公共因子的提取，以及指数尺度的变换；Q、K、V 的角色没有被随意交换。
 
 </details>
 
-<a id="faq"></a>
-## 11. 常见问题
+### 8.3 理解主线之后再看什么
 
-### FlashAttention 等于 linear attention 吗
-
-不等于。本文计算的仍是 dense softmax attention；减少中间存储和 I/O，不代表去掉了二次规模的 query-key 计算。
-
-### Exact attention 是逐 bit 一致吗
-
-不是。这里指没有用稀疏截断、低秩替代等方式改变目标 attention 运算。在浮点数中，加法和 reduction 的顺序不同，舍入误差可能不同。低精度量化路径还有额外误差，需要独立评估。
-
-### 为什么不直接把全部 Q/K/V 放进 SRAM
-
-片上空间有限，而且不只放 Q/K/V，还要容纳 score tile、输出累积、统计量、流水线缓冲等。块越大也不一定越好：它可能增加寄存器或 shared-memory 压力，减少可并行工作的 blocks。
-
-### “只写一次输出”适用于所有版本吗
-
-不是。本文用 Q-block 外层遍历、输出块处理完成后写出的前向结构教学。FA1 原始 Algorithm 1 的 K/V 外层遍历会读写部分输出和统计量。跨版本最稳定的核心是避免全局 $N\times N$ 的 S/P 落 HBM，不是所有张量只读写一次。[FA1 Algorithm 1](https://arxiv.org/html/2205.14135v2#S3.SS1)
-
-### 单 token decode 也是 $N\times N$ 吗
-
-不是。若一次只有一个 query，访问长度为 $N$ 的 KV cache，score shape 是 $1\times N$。它与训练或长 prompt prefill 的 $N\times N$ 场景不同，不能直接套用本文那笔中间矩阵账单。Decode 的优化还要考虑 KV-cache 读取、batch 和并行分工。
-
-### Causal mask 会让第一个 token 的 K/V 更短吗
-
-不会。每个 token 的 K/V 向量维度固定；mask 限制某个 query 可以与哪些 keys 配对。向量内容可能包含前层上下文，但不是把历史 token 的 K/V 拼进当前 token，导致向量越来越长。
-
-### 加了 dropout 怎么办
-
-本文推导和代码不实现 dropout。训练时如果对概率施加 dropout，forward/backward 必须使用一致的随机 mask 和缩放；重计算需要能重现它。不能把“重算未 dropout 的 P”直接当成所有 dropout backward 情况的完整实现。
-
-### 一句话怎样解释 FlashAttention
-
-**把完整 attention 拆成可以立即消费的小块，用可合并的 softmax 统计量保持数学结果，再用重计算避免保存巨大的反向中间状态。**
+- [完整 Q/K/V 矩阵手算](Advanced_Notes_CN.md#worked)：value 扩展为二维向量，输出变为 $[2,1.25]$。
+- [Causal mask 与边界情况](Advanced_Notes_CN.md#forward)：看不见的 token 怎么排除。
+- [没有保存 P，反向传播怎么办](Advanced_Notes_CN.md#backward)：用保存的统计量分块重算概率。
+- [FA2 / FA3](Advanced_Notes_CN.md#versions)：工作分配与硬件执行的进一步优化。
 
 <a id="references"></a>
-## 12. 参考资料
+### 来源与范围
 
-本文是原创教学解释，不是论文逐段翻译。手算数据、梯度例子和简化 I/O 数值由本教程构造；图片由仓库内脚本绘制，未复制参考截图。
+这篇主线针对无 dropout 的 dense attention，以一个 query、标量 value 开始，再推广到向量。前向采用 Q-block 外层、最后归一化的教学写法，不逐行复刻 FA1 原始伪代码。手算数字和规则解释为本文自拟。
 
-1. [Dao et al., FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness, 2022](https://arxiv.org/abs/2205.14135)。重点看 §2、§3.1、§3.2 与附录 B。
-2. [Milakov & Gimelshein, Online normalizer calculation for softmax, 2018](https://arxiv.org/abs/1805.02867)。理解在线更新 normalizer 的背景。
-3. [Dao, FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning, 2023](https://tridao.me/publications/flash2/flash2.pdf)。重点看 §3.1 的输出累积写法、§3.2–3.3 的并行分工。
-4. [Shah et al., FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision, 2024](https://arxiv.org/abs/2407.08608)。了解 Hopper 上的异步与低精度优化。
-5. [Tri Dao：FlashAttention-3 作者说明](https://tridao.me/blog/2024/flash3/)。配合理解 TMA、WGMMA 与 softmax/GEMM 重叠。
-6. [FlashAttention 官方代码仓库](https://github.com/Dao-AILab/flash-attention)。查安装和具体后端支持时，以你选择的版本为准。
-7. [Goto & van de Geijn, Anatomy of High-Performance Matrix Multiplication, 2008](https://www.cs.utexas.edu/~pingali/CSE392/2011sp/lectures/a12-goto.pdf)。CPU 多级存储、缓存分块、packing 和寄存器微块。
-8. [GotoBLAS/BLIS：矩阵乘法逐步优化教程](https://github.com/flame/how-to-optimize-gemm/wiki)。从输出元素复用，到向量化、blocking 与 packing。
-9. [oneDNN：Post-ops](https://uxlfoundation.github.io/oneDNN/dev_guide_attributes_post_ops.html) 与 [SDPA](https://uxlfoundation.github.io/oneDNN/dev_guide_graph_sdpa.html)。算子融合与优化 CPU attention 的具体例子；平台支持以所用版本为准。
-10. [NumPy：matmul](https://numpy.org/doc/stable/reference/generated/numpy.matmul.html)。理解 NumPy 矩阵乘法与底层 BLAS 的关系。
-
-本教程聚焦算法原理与 FA2/FA3 的教学性延伸，不声称列举全部后续版本，也没有给出未经实测的加速承诺。
+算法依据：[FlashAttention](https://arxiv.org/abs/2205.14135)、[Online normalizer](https://arxiv.org/abs/1805.02867)、[FlashAttention-2](https://tridao.me/publications/flash2/flash2.pdf)。更多硬件、CPU 和版本资料见[进阶参考资料](Advanced_Notes_CN.md#references)。

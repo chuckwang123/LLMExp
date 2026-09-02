@@ -11,7 +11,7 @@ LLM 原理学习与可复现的小实验。
 
 [直接阅读中文教程](flashattention/docs/FlashAttention_Explained_CN.md)
 
-从 Online Softmax 和 rescale 的具体数字出发，理解分块、数据搬运、反向重计算，以及 CPU cache blocking 与 GPU 优化的联系。
+先用一个输出为 25 的加权平均，逐步解释分配律、结合律与指数法则，再理解 Online Softmax、rescale 和 CPU/GPU 数据复用。反向传播等细节另有[进阶参考](flashattention/docs/Advanced_Notes_CN.md)。
 
 ```bash
 cd flashattention
